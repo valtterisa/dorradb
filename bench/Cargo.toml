@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 dorradb = { path = ".." }
-rocksdb = { version = "*", default-features = false }
+rocksdb = { version = "0.25", default-features = false }
 tempfile = "3"
 
 [profile.release]

@@ -137,7 +137,25 @@ node --test viz/model.test.js
 
 ## Benchmarks
 
-@@BENCH@@
+Against RocksDB 11.8 with its default sizes on both sides: 3 million keys, 331 MiB of data, 64 MiB memtable, 32 MiB block cache, no compression. Median of 3 rounds on an Apple M1.
+
+| | DorraDB | RocksDB |
+|---|---:|---:|
+| Write, random | 350,425/s | 337,605/s |
+| Overwrite, random | 304,445/s | 304,872/s |
+| Synced write, 1 thread | 266/s | 262/s |
+| Synced write, 8 threads | 1,125/s | 1,084/s |
+| Read | 342,510/s | 234,635/s |
+| Read, missing key | 3,087,030/s | 1,484,429/s |
+| Read, 4 threads | 1,307,207/s | 817,428/s |
+| Read, 4 threads, during writes | 691,196/s | 547,708/s |
+| Scan of 100 pairs | 44,534/s | 24,377/s |
+| Write amplification (lower is better) | 4.20x | 3.22x |
+| Space amplification (lower is better) | 1.56x | 1.44x |
+
+DorraDB reads faster and writes about as fast, but it writes more to disk for the same data. With a 4 MiB memtable, RocksDB is about 25% faster at unsynced writes.
+
+This is one machine and one kind of workload, and all the data fits in the operating system's file cache. RocksDB also does far more than this benchmark shows. See [bench/README.md](bench/README.md) for the setup and how to run it.
 
 ## Not included
 
