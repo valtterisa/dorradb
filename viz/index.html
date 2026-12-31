@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DorraDB: how a write moves through the LSM tree</title>
+<style>
+  :root {
+    --ram: #dfe8ec; --ram-line: #a9bac2; --ink: #14232b; --ink-soft: #48606c;
+    --disk: #14232b; --disk-line: #37505d; --pale: #e6eff3; --pale-soft: #9db4bf;
+    --page: #f3f6f7; --card: #ffffff; --rule: #cbd6db;
+    --put: #f0a92e; --put-ram: #a86400; --del: #ff7f66; --del-ram: #b93218; --busy: #6fd3e8;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--page); color: var(--ink); font: 15px/1.5 system-ui, sans-serif; }
+  main { max-width: 1240px; margin: 0 auto; padding: 24px 20px 48px; }
+  h1 { font-size: 24px; line-height: 1.2; margin: 0 0 4px; letter-spacing: -.01em; }
+  code { font-family: var(--mono); font-size: .9em; }
+  h2 { font-size: 15px; margin: 0 0 10px; }
+  p { margin: 0; }
+  .note { color: var(--ink-soft); max-width: 75ch; }
+  .bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 18px 0 12px; }
+  .bar .gap { flex: 1; }
+  button, input, select { font: inherit; color: inherit; border: 1px solid var(--ink-soft); border-radius: 5px; background: var(--card); padding: 6px 12px; min-height: 36px; }
+  button { cursor: pointer; }
+  button:hover:not(:disabled) { background: var(--ram); }
+  button:disabled { opacity: .5; cursor: default; }
+  button.main { background: var(--ink); color: #fff; border-color: var(--ink); min-width: 84px; }
+  button.main:hover { background: #29414d; }
+  button.danger { border-color: var(--del-ram); color: var(--del-ram); }
+  :focus-visible { outline: 3px solid #1b87a3; outline-offset: 2px; }
+  label { display: inline-flex; gap: 8px; align-items: center; }
+  input[type=range] { padding: 0; width: 110px; }
+  #now { min-height: 52px; padding: 13px 16px; background: var(--card); border: 1px solid var(--rule); border-bottom: 0; border-radius: 8px 8px 0 0; font-weight: 600; }
+  .scroll { overflow-x: auto; border-radius: 0 0 8px 8px; }
+  svg { display: block; width: 100%; min-width: 760px; height: auto; }
+  svg text { font: 12px system-ui, sans-serif; }
+  svg .title { font-weight: 650; font-size: 13px; }
+  svg .mono { font-family: var(--mono); font-size: 11px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 20px; margin: 10px 0 24px; color: var(--ink-soft); font-size: 13px; }
+  .legend span { display: inline-flex; gap: 7px; align-items: center; }
+  .legend i { width: 14px; height: 14px; border-radius: 2px; background: var(--disk); display: grid; place-items: center; }
+  .legend i::before { content: ""; width: 4px; height: 10px; background: var(--c); }
+  .legend i.box::before { display: none; }
+  .legend i.reading { border: 2px solid var(--busy); }
+  .legend i.writing { border: 2px dashed var(--busy); }
+  .cols { display: grid; grid-template-columns: 1fr 1.3fr 1fr; gap: 16px; align-items: start; }
+  .card { background: var(--card); border: 1px solid var(--rule); border-radius: 8px; padding: 16px; min-width: 0; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+  .row input { min-width: 0; width: 84px; } .row #value { flex: 1; width: 90px; }
+  ol { list-style: none; margin: 0; padding: 0; }
+  #log { height: 270px; overflow-y: auto; font-size: 13.5px; }
+  #log li { padding: 5px 0; border-bottom: 1px solid var(--rule); }
+  #log li.crash, #log li.stall { color: var(--del-ram); font-weight: 600; }
+  #read { font-size: 13.5px; min-height: 120px; }
+  #read li { padding: 3px 0; } #read li.hit { font-weight: 650; } #read li.skip { color: var(--ink-soft); }
+  #read .answer { margin-top: 6px; font-weight: 650; }
+  dl { margin: 0; display: grid; grid-template-columns: 1fr auto; gap: 7px 12px; }
+  dt { color: var(--ink-soft); } dd { margin: 0; font-family: var(--mono); text-align: right; }
+  .small { font-size: 13px; color: var(--ink-soft); margin-top: 12px; }
+  @media (max-width: 900px) { .cols { grid-template-columns: 1fr; } .bar .gap { display: none; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>How a write moves through DorraDB</h1>
+  <p class="note">Every write is saved to the log on disk first, then to the memtable in RAM. Full memtables become sorted tables, and compaction merges those downward. <span id="source">This page runs a small JavaScript model of the design. To watch the real engine instead, run <code>cargo run --release -- viz</code>.</span></p>
+
+  <div class="bar">
+    <button class="main" id="play">Pause</button>
+    <button id="step">Step</button>
+    <button id="skip">Skip ahead</button>
+    <label>Speed <input type="range" id="speed" min="0" max="6" step="1" value="2"></label>
+    <label>Writes
+      <select id="load">
+        <option value="0">None</option>
+        <option value="1" selected>Steady</option>
+        <option value="6">Heavy, 6 keys per transaction</option>
+      </select>
+    </label>
+    <span class="gap"></span>
+    <button id="reset">Reset</button>
+    <button class="danger" id="crash">Cut the power</button>
+  </div>
+
+  <div id="now"></div>
+  <div class="scroll"><svg id="view" viewBox="0 0 1200 560" role="img" aria-label="Memtables in RAM above, and the write-ahead log and table levels on disk below"></svg></div>
+  <div class="legend">
+    <span><i style="--c:var(--put)"></i>Value</span>
+    <span><i style="--c:var(--del)"></i>Delete marker</span>
+    <span><i class="box reading"></i>Being merged</span>
+    <span><i class="box writing"></i>Being written, not live yet</span>
+    <span>Hover a table for its key range and contents.</span>
+  </div>
+
+  <div class="cols">
+    <section class="card">
+      <h2>Try a key</h2>
+      <form id="form">
+        <div class="row">
+          <input id="key" type="number" min="0" max="199" value="42" required aria-label="Key, 0 to 199">
+          <input id="value" value="Ada" maxlength="40" aria-label="Value">
+        </div>
+        <div class="row">
+          <button name="op" value="get">Get</button>
+          <button name="op" value="set">Set</button>
+          <button name="op" value="del">Delete</button>
+        </div>
+      </form>
+      <div id="read" aria-live="polite"></div>
+    </section>
+    <section class="card"><h2>What happened</h2><ol id="log" tabindex="0" aria-label="Event log"></ol></section>
+    <section class="card">
+      <h2>Cost</h2>
+      <dl id="stats"></dl>
+      <p class="small">Write amplification is entries written to disk, log included, for each entry you wrote. It is what leveled compaction pays to keep reads short.</p>
+    </section>
+  </div>
+</main>
+
+<script src="model.js"></script>
+<script src="live.js"></script>
+<script>
+"use strict";
+const { Model, CONFIG, name, keyName } = LSM;
+const $ = (id) => document.getElementById(id);
+const svg = $("view");
+const NS = "http://www.w3.org/2000/svg";
+const calm = matchMedia("(prefers-reduced-motion: reduce)");
+const TICK_MS = [1600, 1000, 600, 350, 180, 90, 40];
+
+// Every row except the WAL shares one horizontal axis: the key.
+const LEFT = 190, RIGHT = 1180, KEY_W = (RIGHT - LEFT) / CONFIG.keys;
+const x = (key) => LEFT + (key + 0.5) * KEY_W;
+const Y = { mem: 40, frozen: 104, disk: 158, wal: 184, l0: 236, l1: 384, l2: 456, axis: 534, end: 560 };
+const L0_STEP = 16;
+
+// Served by `dorradb viz`, the page shows the real engine; otherwise the model.
+const LIVE = location.protocol.startsWith("http") && document.documentElement.hasAttribute("data-live");
+const send = (path) => fetch(path).then((r) => r.json());
+
+let model, playing = true, timer, probe = null, places = new Map(), log = [];
+
+function el(tag, attrs, parent, text) {
+  const node = document.createElementNS(NS, tag);
+  for (const k in attrs) node.setAttribute(k, attrs[k]);
+  if (text !== undefined) node.textContent = text;
+  parent.append(node);
+  return node;
+}
+
+function label(y, title, detail, onDisk) {
+  el("text", { x: 16, y, class: "title", fill: onDisk ? "var(--pale)" : "var(--ink)" }, scene, title);
+  el("text", { x: 16, y: y + 16, fill: onDisk ? "var(--pale-soft)" : "var(--ink-soft)" }, scene, detail);
+}
+
+const color = (e, ram) => `var(--${e.del ? "del" : "put"}${ram ? "-ram" : ""})`;
+const describe = (e) => `${keyName(e.key)} ${e.del ? "deleted" : "= " + e.value}`;
+
+let scene;
+function draw() {
+  scene = document.createElementNS(NS, "g");
+  places = new Map();
+  const m = model;
+  el("rect", { x: 0, y: 0, width: 1200, height: Y.disk, fill: "var(--ram)" }, scene);
+  el("rect", { x: 0, y: Y.disk, width: 1200, height: Y.end - Y.disk, fill: "var(--disk)" }, scene);
+  el("text", { x: 1184, y: 20, "text-anchor": "end", fill: "var(--ink-soft)" }, scene, "RAM: lost when the power goes");
+  el("text", { x: 1184, y: Y.disk + 18, "text-anchor": "end", fill: "var(--pale-soft)" }, scene,
+    `Disk: ${m.manifest.version ? `manifest v${m.manifest.version}` : "the manifest"}${LIVE ? "" : ","} needs WAL ${name(m.manifest.oldestWal)} onward`);
+
+  label(Y.mem + 12, "Memtable", `${m.mem.entries.length} / ${CONFIG.memtableEntries} entries`, false);
+  memtable(m.mem, "mem", Y.mem, 44);
+  label(Y.frozen + 12, "Frozen", m.frozen.length ? "waiting to flush" : "none", false);
+  for (let i = 0; i < CONFIG.maxFrozen; i++) {
+    const y = Y.frozen + i * 22;
+    if (m.frozen[i]) memtable(m.frozen[i], `frozen:${m.frozen[i].walId}`, y, 18);
+    else el("rect", { x: LEFT, y, width: RIGHT - LEFT, height: 18, fill: "none", stroke: "var(--ram-line)", "stroke-dasharray": "2 5" }, scene);
+  }
+
+  label(Y.wal + 8, "Write-ahead log", "in order of arrival", true);
+  drawWal();
+
+  const l0 = m.levels[0];
+  label(Y.l0 + 14, "L0", `${l0.length} tables, may overlap`, true);
+  for (const [n, text] of [[CONFIG.l0Trigger, "compact"], [CONFIG.l0Stall, "stall"]]) {
+    const y = Y.l0 + n * L0_STEP - 1;
+    el("line", { x1: LEFT, x2: RIGHT, y1: y, y2: y, stroke: "var(--disk-line)", "stroke-dasharray": "3 4" }, scene);
+    el("text", { x: LEFT - 8, y: y + 4, "text-anchor": "end", fill: "var(--pale-soft)" }, scene, text);
+  }
+  const { flush, compact } = m.building;
+  l0.forEach((t, i) => sst(t, Y.l0 + i * L0_STEP, 12, 0));
+  if (flush) flush.tables.forEach((t) => sst(t, Y.l0 + l0.length * L0_STEP, 12, 0, true));
+
+  for (const [level, y, size] of [[1, Y.l1, `${m.levels[1].length} / ${CONFIG.l1Tables} tables`], [2, Y.l2, `${m.levels[2].length} / 40 tables`]]) {
+    el("line", { x1: 16, x2: RIGHT, y1: y - 10, y2: y - 10, stroke: "var(--disk-line)" }, scene);
+    label(y + 14, `L${level}`, size, true);
+    m.levels[level].forEach((t) => sst(t, y, 22, level));
+    if (compact && compact.level === level) compact.tables.forEach((t) => sst(t, y + 28, 22, level, true));
+  }
+
+  for (let k = 0; k <= CONFIG.keys; k += 25) {
+    const key = Math.min(k, CONFIG.keys - 1);
+    el("text", { x: x(key), y: Y.axis + 14, "text-anchor": "middle", class: "mono", fill: "var(--pale-soft)" }, scene, keyName(key));
+  }
+  el("text", { x: 16, y: Y.axis + 14, fill: "var(--pale-soft)" }, scene, "Key");
+
+  if (probe) drawProbe();
+  svg.replaceChildren(scene);
+}
+
+function memtable(mem, at, y, h) {
+  places.set(at, { y: y + h / 2 });
+  const g = el("g", {}, scene);
+  el("title", {}, g, mem.entries.length ? mem.entries.map(describe).join("\n") : "Empty");
+  el("rect", { x: LEFT, y, width: RIGHT - LEFT, height: h, rx: 3, fill: "#fff", stroke: "var(--ram-line)" }, g);
+  const seen = new Map();
+  for (const e of mem.entries) {
+    // Older versions of a key stay underneath the newer ones.
+    const n = seen.get(e.key) ?? 0;
+    seen.set(e.key, n + 1);
+    const size = h > 20 ? 10 : 12;
+    el("rect", { x: x(e.key) - 2.5, y: y + h - 3 - size - (n % 3) * (size + 2) * (h > 20), width: 5, height: size, fill: color(e, true) }, g);
+  }
+}
+
+function drawWal() {
+  const total = model.wals.reduce((n, w) => n + w.records.reduce((k, r) => k + r.entries.length, 0), 0);
+  const cell = Math.min(11, (RIGHT - LEFT - model.wals.length * 90) / Math.max(total, 1));
+  let at = LEFT;
+  for (const w of model.wals) {
+    const count = w.records.reduce((k, r) => k + r.entries.length, 0);
+    const width = Math.max(76, count * cell + 10);
+    const g = el("g", {}, scene);
+    el("title", {}, g, `WAL ${name(w.id)}\n` + w.records.map((r) => `#${r.seq} ${r.entries.map(describe).join(", ")}${r.synced ? "" : " (not synced)"}`).join("\n"));
+    el("rect", { x: at, y: Y.wal, width, height: 20, rx: 2, fill: "#1f343f", stroke: "var(--disk-line)" }, g);
+    el("text", { x: at, y: Y.wal + 34, class: "mono", fill: "var(--pale-soft)" }, g, name(w.id));
+    let cx = at + 5;
+    for (const r of w.records) {
+      for (const e of r.entries) {
+        el("rect", { x: cx + 1, y: Y.wal + 4, width: Math.max(cell - 3, 2), height: 12, fill: r.synced ? color(e) : "none", stroke: color(e) }, g);
+        cx += cell;
+      }
+    }
+    places.set(`wal:${w.id}`, { y: Y.wal + 10, x: cx - cell / 2 });
+    at += width + 14;
+  }
+}
+
+function sst(t, y, h, level, writing) {
+  places.set(`sst:${t.id}`, { y: y + h / 2 });
+  const merging = model.compacting.has(t.id);
+  const g = el("g", { "data-sst": t.id }, scene);
+  el("title", {}, g, `L${level} table ${name(t.id)}, keys ${keyName(t.min)} to ${keyName(t.max)}\n` + t.entries.map(describe).join("\n"));
+  el("rect", {
+    x: x(t.min) - KEY_W / 2, y, width: (t.max - t.min + 1) * KEY_W, height: h, rx: 2,
+    fill: writing ? "none" : "#2a4552", stroke: writing || merging ? "var(--busy)" : "#4d6b7a",
+    "stroke-width": writing || merging ? 1.8 : 1, "stroke-dasharray": writing ? "4 3" : "none",
+  }, g);
+  for (const e of t.entries) el("rect", { x: x(e.key) - 1.75, y: y + 2.5, width: 3.5, height: h - 5, fill: color(e) }, g);
+}
+
+function drawProbe() {
+  el("line", { x1: x(probe.key), x2: x(probe.key), y1: Y.mem - 8, y2: Y.axis, stroke: "var(--busy)", "stroke-width": 1.5, "stroke-dasharray": "5 4" }, scene);
+  probe.steps.forEach((s, i) => {
+    const place = places.get(s.at);
+    if (!place) return; // the table was merged away since the read
+    el("circle", { cx: x(probe.key), cy: place.y, r: 8, fill: s.result === "hit" ? "var(--put)" : "var(--pale)", stroke: "var(--ink)" }, scene);
+    el("text", { x: x(probe.key), y: place.y + 4, "text-anchor": "middle", class: "mono", fill: "#14232b" }, scene, i + 1);
+  });
+}
+
+function animate(events, before) {
+  const duration = Math.min(700, TICK_MS[$("speed").value] * 0.9);
+  if (calm.matches || duration < 100) return;
+  for (const { moves } of events) {
+    for (const m of moves) {
+      // "client" is above the picture; sources may have just disappeared.
+      const from = m.from === "client" ? { y: 0 } : before.get(m.from) ?? places.get(m.from);
+      const to = places.get(m.to);
+      if (!from || !to) continue;
+      const dot = el("circle", { r: 4.5, fill: color(m), stroke: "#14232b", "pointer-events": "none" }, svg);
+      const at = (p) => `translate(${p.x ?? x(m.key)}px, ${p.y}px)`;
+      dot.animate([{ transform: at(from) }, { transform: at(to) }], { duration, easing: "ease-in-out", fill: "both" }).onfinish = () => dot.remove();
+    }
+  }
+}
+
+function show(events, before) {
+  if (events.length) {
+    for (const e of events) {
+      // One line per merge, updated in place, instead of dozens.
+      const last = e.type === "merge" ? log.findIndex((o) => o.type === "merge" || o.type === "compact") : -1;
+      if (last >= 0 && log[last].type === "merge") log[last] = e;
+      else log.unshift(e);
+    }
+    log.length = Math.min(log.length, 80);
+    const rank = ["crash", "recover", "stall", "compact", "manifest", "rotate", "flush", "merge"];
+    const top = [...events].sort((a, b) => (rank.indexOf(a.type) + 1 || 99) - (rank.indexOf(b.type) + 1 || 99))[0];
+    $("now").textContent = top.text;
+    $("log").replaceChildren(...log.map((e) => {
+      const li = document.createElement("li");
+      li.className = e.type;
+      li.textContent = e.text;
+      return li;
+    }));
+  }
+  draw();
+  animate(events, before);
+  stats();
+}
+
+function stats() {
+  const { stats: s } = model;
+  const written = s.wal + s.flushed + s.compacted;
+  const live = [...model.acked.values()].filter((e) => !e.del).length;
+  const rows = [
+    ["Entries you wrote", s.user],
+    ["Written to the WAL", s.wal],
+    ["Written by flushes", s.flushed],
+    ["Written by compaction", s.compacted],
+    ["Write amplification", s.user ? (written / s.user).toFixed(1) + "x" : "n/a"],
+    ["Live keys", live],
+    ["Entries stored in tables", model.levels.flat().reduce((n, t) => n + t.entries.length, 0)],
+    ["Old entries dropped", s.dropped],
+    ["Power cuts survived", s.crashes],
+  ];
+  $("stats").replaceChildren(...rows.flatMap(([k, v]) => {
+    const dt = document.createElement("dt"), dd = document.createElement("dd");
+    dt.textContent = k; dd.textContent = v;
+    return [dt, dd];
+  }));
+}
+
+function feed() {
+  const size = Number($("load").value);
+  if (!size || model.recovering || model.queue.length) return;
+  const keys = new Set();
+  while (keys.size < size) keys.add(Math.floor(Math.random() * CONFIG.keys));
+  model.commit([...keys].map((key) => (Math.random() < 0.15 ? { key, del: true } : { key })));
+}
+
+function tick() {
+  if (LIVE) return send("/step");
+  feed();
+  const before = places;
+  show(model.tick(), before);
+}
+
+function schedule() {
+  clearTimeout(timer);
+  if (LIVE) return send(playing ? `/play?ms=${TICK_MS[$("speed").value]}` : "/pause");
+  if (playing) timer = setTimeout(() => { tick(); schedule(); }, TICK_MS[$("speed").value]);
+}
+
+function setPlaying(on) {
+  playing = on;
+  $("play").textContent = on ? "Pause" : "Play";
+  schedule();
+}
+
+let stream, pending = [], frame = 0;
+
+/** Starts a new database in the server and follows its events. */
+function connect() {
+  stream?.close();
+  stream = new EventSource("/events");
+  stream.onopen = () => { fresh(); send(`/load?n=${$("load").value}`); schedule(); };
+  stream.onerror = () => { $("now").textContent = "Lost the connection to dorradb viz. Is it still running?"; };
+  stream.onmessage = ({ data }) => {
+    const shown = model.apply(JSON.parse(data));
+    if (shown) pending.push(shown);
+    // Several threads can report at once; draw them together.
+    frame ||= requestAnimationFrame(() => {
+      frame = 0;
+      const events = pending;
+      pending = [];
+      show(events, places);
+    });
+  };
+}
+
+function reset() {
+  if (LIVE) connect();
+  else fresh();
+}
+
+function fresh() {
+  model = LIVE ? new LiveModel() : new Model();
+  probe = null;
+  log = [];
+  $("log").replaceChildren();
+  $("read").textContent = "Get a key to see where the database looks for it, and in what order.";
+  $("now").textContent = "Empty database: one WAL, one memtable, no tables.";
+  draw();
+  stats();
+}
+
+function read(key) {
+  const box = $("read");
+  if (LIVE) return readLive(key, box);
+  if (model.recovering) { box.textContent = "The database is recovering. Try again in a moment."; return; }
+  probe = model.get(key);
+  showRead(key, box);
+}
+
+async function readLive(key, box) {
+  const got = await send(`/get?key=${key}`);
+  if (got.recovering || got.error) {
+    box.textContent = got.error ?? "The database is recovering. Try again in a moment.";
+    return;
+  }
+  const NOTES = {
+    found: ["hit", "found"], deleted: ["hit", "found a delete marker"],
+    filtered: ["skip", "Bloom filter: not here, no disk read"],
+  };
+  const steps = got.probes.map(({ at, level, outcome }) => {
+    const [result, note] = NOTES[outcome] ?? ["miss", level < 0 ? "not here" : "read one block, false positive"];
+    const label = level >= 0 ? `L${level} table ${name(at.split(":")[1])}` : at === "mem" ? "Memtable" : "Frozen memtable";
+    return { at, label, result, note };
+  });
+  const deleted = got.probes.at(-1)?.outcome === "deleted";
+  probe = { key, steps, found: got.value !== null, entry: got.value !== null || deleted ? { value: got.value } : null };
+  showRead(key, box);
+}
+
+function showRead(key, box) {
+  const list = document.createElement("ol");
+  probe.steps.forEach((s, i) => {
+    const li = document.createElement("li");
+    li.className = s.result;
+    li.textContent = `${i + 1}. ${s.label}: ${s.note}`;
+    list.append(li);
+  });
+  const answer = document.createElement("p");
+  answer.className = "answer";
+  answer.textContent = probe.found ? `${keyName(key)} = ${probe.entry.value}`
+    : `${keyName(key)} not found${probe.entry ? " (hit a delete marker, so the search stops)" : ""}`;
+  box.replaceChildren(list, answer);
+  draw();
+}
+
+$("play").onclick = () => setPlaying(!playing);
+$("step").onclick = () => { setPlaying(false); tick(); };
+$("skip").onclick = () => {
+  if (LIVE) return send("/skip?n=150");
+  const events = [];
+  for (let i = 0; i < 150; i++) { feed(); events.push(...model.tick()); }
+  show(events.map((e) => ({ ...e, moves: [] })), places);
+};
+$("speed").oninput = schedule;
+$("load").onchange = () => { if (LIVE) send(`/load?n=${$("load").value}`); };
+$("reset").onclick = () => { reset(); if (!LIVE) schedule(); };
+$("crash").onclick = () => {
+  probe = null;
+  if (LIVE) return send("/crash");
+  show(model.crash(), places);
+  schedule();
+};
+$("form").onsubmit = (event) => {
+  event.preventDefault();
+  const key = Number($("key").value), op = event.submitter?.value ?? "get";
+  if (op === "get") return read(key);
+  if (model.recovering) { $("read").textContent = "The database is recovering. Try again in a moment."; return; }
+  probe = null;
+  if (LIVE) send(op === "del" ? `/delete?key=${key}` : `/set?key=${key}&value=${encodeURIComponent($("value").value)}`);
+  else model.commit([op === "del" ? { key, del: true } : { key, value: $("value").value }]);
+  $("read").textContent = `${op === "del" ? "Delete" : "Set"} ${keyName(key)} is queued${playing ? "." : ". Press Step or Play to run it."}`;
+  draw();
+};
+
+if (LIVE) $("source").textContent = "This is the real Rust engine, slowed down, on a simulated disk. Nothing is saved.";
+reset();
+if (!LIVE) schedule();
+</script>
+</body>
+</html>

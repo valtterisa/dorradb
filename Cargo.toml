@@ -1,0 +1,27 @@
+[package]
+name = "dorradb"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.89" # std::fs::File::try_lock
+description = "Embedded key-value store: an LSM tree with ACID transactions"
+license = "MIT"
+repository = "https://github.com/valtterisa/dorradb"
+include = ["src/**", "viz/*.html", "viz/*.js", "README.md", "LICENSE"]
+
+[dependencies]
+crc32fast = "1.5"
+crossbeam-skiplist = "0.1.3"
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+debug = 1
+
+# The crash and model tests are far too slow without optimization.
+[profile.test]
+opt-level = 1
