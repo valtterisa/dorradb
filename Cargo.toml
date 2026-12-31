@@ -1,0 +1,21 @@
+[package]
+name = "dorradb"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.89" # std::fs::File::try_lock
+description = "Embedded key-value store: an LSM tree with ACID transactions"
+license = "MIT"
+repository = "https://github.com/valtterisa/dorradb"
+include = ["src/**", "README.md", "LICENSE"]
+
+[features]
+# In-memory filesystem that simulates power loss and I/O errors. Test use only.
+sim = []
+
+[dev-dependencies]
+# Turns `sim` on for tests/ without making users enable it.
+dorradb = { path = ".", features = ["sim"] }
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"

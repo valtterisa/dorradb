@@ -4,3 +4,4 @@
 *.dorradb-wal
 *.dorradb.lock
 *.dorradb.tmp
+/target/
