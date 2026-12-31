@@ -11,11 +11,9 @@
 //!   parent directory.
 
 mod os;
-#[cfg(any(test, feature = "sim"))]
 mod sim;
 
 pub use os::OsFs;
-#[cfg(any(test, feature = "sim"))]
 pub use sim::{Crash, Fault, SimFs};
 
 use std::ffi::OsString;
