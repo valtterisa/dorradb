@@ -128,9 +128,8 @@ impl Version {
         self.fullest(opts).is_some()
     }
 
-    /// Chooses inputs. `cursors` remembers where each level left off, so that
-    /// compaction takes turns through the key space.
-    pub fn pick(&self, opts: &Options, cursors: &mut [Vec<u8>; LEVELS]) -> Option<Compaction> {
+    /// Chooses what to compact next, if anything needs it.
+    pub fn pick(&self, opts: &Options) -> Option<Compaction> {
         let level = self.fullest(opts)?;
         let tables = &self.levels[level];
         let upper = if level == 0 {
@@ -138,9 +137,13 @@ impl Version {
             // older version of the same key.
             tables.clone()
         } else {
-            let next = tables.partition_point(|t| t.meta.first <= cursors[level]);
-            let table = tables.get(next).or(tables.first())?;
-            cursors[level] = table.meta.first.clone();
+            // The table that drags along the least data from the level below.
+            let cost = |t: &Arc<Table>| {
+                let below = overlapping(&self.levels[level + 1], &t.meta.first, &t.meta.last);
+                level_bytes(below) as f64 / t.meta.size as f64
+            };
+            let cheapest = tables.iter().map(|t| (cost(t), t));
+            let (_, table) = cheapest.min_by(|a, b| a.0.total_cmp(&b.0))?;
             vec![table.clone()]
         };
         let first = upper.iter().map(|t| &t.meta.first).min()?;

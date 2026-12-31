@@ -142,6 +142,69 @@ in_parts! {
     power_off_without_sync_2: Fault::PowerOff, false, 2;
 }
 
+/// Threads writing at once share commits. Each must still be able to trust its
+/// own acknowledgements, and find its writes in order.
+#[test]
+fn shared_commits_survive_power_loss() {
+    const THREADS: usize = 6;
+    const WRITES: usize = 25;
+    let key = |t: usize, i: usize| format!("t{t}:{i:03}");
+    let mut shared = false;
+    for at in (0..400).step_by(3) {
+        let fs = SimFs::new();
+        fs.set_fault(Some(Fault::PowerOff(at)));
+        let mut acked = [0; THREADS];
+        if let Ok(db) = open(&fs, tiny()) {
+            std::thread::scope(|s| {
+                for (t, acked) in acked.iter_mut().enumerate() {
+                    let db = &db;
+                    s.spawn(move || {
+                        while *acked < WRITES && db.set(key(t, *acked), "x").is_ok() {
+                            // With the power off a read may fail, but not deny it.
+                            assert!(!matches!(db.contains(key(t, *acked)), Ok(false)));
+                            *acked += 1;
+                        }
+                    });
+                }
+            });
+            shared |= db.stats().sequence < acked.iter().sum::<usize>() as u64;
+        }
+        for mode in [Crash::LoseUnsynced, Crash::Random(at)] {
+            let db = open(&fs.crash(mode), tiny()).unwrap();
+            for (t, &acked) in acked.iter().enumerate() {
+                let found = db.begin_read().prefix(format!("t{t}:")).count();
+                assert!(
+                    (acked..=acked + 1).contains(&found),
+                    "{at}: {acked} acked, {found} found"
+                );
+                assert!((0..found).all(|i| db.contains(key(t, i)).unwrap()));
+            }
+            db.verify().unwrap();
+        }
+    }
+    assert!(shared, "no commit was ever shared");
+}
+
+/// With `sync` off, a clean close still has to make everything durable, even
+/// memtables that were waiting to be flushed.
+#[test]
+fn close_makes_unsynced_commits_durable() {
+    for n in 1..120 {
+        let opts = Options {
+            sync: false,
+            ..tiny()
+        };
+        let fs = SimFs::new();
+        let db = open(&fs, opts.clone()).unwrap();
+        for i in 0..n {
+            db.set(format!("{i:03}"), [b'x'; 60]).unwrap();
+        }
+        db.close().unwrap();
+        let db = open(&fs.crash(Crash::LoseUnsynced), opts).unwrap();
+        assert_eq!(contents(&db).len(), n);
+    }
+}
+
 #[test]
 fn failed_sync_disables_writes_but_not_reads() {
     let fs = SimFs::new();

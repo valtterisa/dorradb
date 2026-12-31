@@ -1,204 +1,148 @@
 # DorraDB
 
-Embedded key-value store for Go on **Linux, macOS, and Windows**. DorraDB provides **ACID transactions**. One process opens a path; values live in **4 KiB pages** on disk; an in-memory index maps keys to `(page, slot)`. Each commit appends to the WAL and fsyncs (unless disabled), then applies to in-memory pages (flushed on checkpoint).
+An embedded key-value store in Rust with ACID transactions, built as a log-structured merge tree (LSM tree). It follows the design in the storage and transaction chapters of *Designing Data-Intensive Applications*.
 
-**Outside pull requests are not accepted.** Open an [issue](https://github.com/valtterisa/dorradb/issues) if something is wrong, unclear, or broken — reports and discussion are welcome. Changes land from the maintainer only.
+- Atomic, durable transactions, with one writer at a time
+- Snapshot reads that never block writes
+- Ordered range and prefix scans
+- Leveled compaction, Bloom filters, a block cache and checksums on everything
+- Runs wherever Rust's standard library has files, with CI on Linux, macOS and Windows
 
-Licensed under [MIT](LICENSE).
+**Outside pull requests are not accepted.** [Issues](https://github.com/valtterisa/dorradb/issues) are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-OS I/O goes through an internal VFS (stdlib + [`gofrs/flock`](https://github.com/gofrs/flock)). Engine code only sees `vfs.FS`.
+The earlier Go version is at the `go-final` tag. Its database files can't be opened by this version.
+
+## Use it
+
+```toml
+[dependencies]
+dorradb = { git = "https://github.com/valtterisa/dorradb" }
+```
+
+```rust
+use dorradb::{Db, Options};
+
+let db = Db::open("app.dorradb", Options::default())?;
+db.set("user:1", "Ada")?;
+let name = db.get("user:1")?; // Option<Vec<u8>>
+
+let mut tx = db.begin_write()?;
+tx.set("user:2", "Grace")?;
+tx.delete("user:1")?;
+tx.commit()?; // both or neither; dropping it discards the writes
+
+let snapshot = db.begin_read();
+for pair in snapshot.prefix("user:") {
+    let (key, value) = pair?;
+}
+```
+
+Good to know:
+
+- **Snapshots:** a transaction sees the database as it was when it began, plus its own writes.
+- **Writers wait for each other.** A thread that holds a `WriteTx` deadlocks if it also calls `db.set` or opens another one.
+- **Old snapshots keep old files.** A long-lived `ReadTx` stops the tables it can see from being deleted.
+- **Failed writes stick.** After a failed disk write or sync, writes return `Error::Fatal` until you reopen the database. Reads keep working.
+- **Limits:** keys are 1 to 1024 bytes and values up to 4 MiB. One process can have the database open at a time.
+
+## How it works
 
 ```text
-app.dorradb         # main database (4 KiB pages; heap records + overflow)
-app.dorradb-wal     # write-ahead log
-app.dorradb.lock    # exclusive advisory lock
+          commit
+            │
+   1. append and fsync ──►  write-ahead log     (disk)
+            │
+   2. insert ───────────►  memtable, 64 MiB     (RAM)
+                                │ full: flush
+                                ▼
+                            L0  tables may overlap
+                                │ 4 tables: compact
+                                ▼
+                            L1  256 MiB, no overlap
+                                │ over its size: compact
+                                ▼
+                            L2  2.5 GiB, then 10x per level
 ```
 
-## Goals
+- **Write:** a transaction is one checksummed record in the log. Once that is synced, it goes into the memtable and the commit returns. When several threads call `set` or `delete` at once, they share one record and one sync.
+- **Flush:** a full memtable is written in the background as a sorted table, and its log is deleted.
+- **Compaction:** merges tables into the next level, dropping overwritten values and delete markers that hide nothing.
+- **Read:** checks the memtable, then L0 from the newest table, then at most one table per level. Bloom filters skip about 99% of the tables that don't have the key.
+- **Recovery:** replays the log into a memtable and flushes it. A torn record at the very end is a commit that was never acknowledged, so it is dropped. Damage anywhere else is reported as `Error::Corrupt`.
 
-### Engine
+The database is a directory:
 
-- [x] One writer at a time, WAL + checkpoint, exclusive file lock
-- [x] Version numbers (`sequence`) on every record
-- [x] **MVCC + multi-reader** (SQLite WAL-style) — many readers + one writer; snapshot at `Begin` (AUTOCOMMIT ops are one-shot txs); readers don’t wait on the writer goroutine (same process)
-- [x] **ACID Transaction API** — every op is a tx (AUTOCOMMIT `Get`/`Set`, or `Begin` / `Commit` / `Rollback`); snapshot isolation; single writer; writes buffered until commit
+| File | Contents |
+|---|---|
+| `MANIFEST` | The live tables and logs. Replaced atomically on each change |
+| `000007.wal` | Write-ahead log, one per memtable |
+| `000005.sst` | Sorted table |
+| `LOCK` | Held while the database is open |
 
-### Reliability
+The formats are described at the top of `src/wal.rs`, `src/sstable/mod.rs` and `src/manifest.rs`.
 
-- [x] Crash/recovery tests, concurrent stress, poison-on-I/O-failure, commit markers, WAL tail truncation
-- [ ] Fuzz, durability docs, format migrations, backup, corruption/verify CLI
+### See it run
 
-### Later (SQL)
-
-- [ ] **B-tree** (or equivalent) on the existing buffer pool for ordered keys / range scans
-- [ ] **Query planner**
-- [ ] **Query engine** — execute plans against the store
-- [ ] **SQL** — parser + bind to the planner/engine
-
-## Embed
-
-```go
-db, err := dorradb.Open("app.dorradb")
-if err != nil {
-    log.Fatal(err)
-}
-defer db.Close()
-
-err = db.Set([]byte("user:1"), []byte(`{"name":"Ada"}`))
-val, err := db.Get([]byte("user:1"))
-ok, err := db.Has([]byte("user:1"))
-err = db.Delete([]byte("user:1"))
-stats := db.Stats()
-
-tx, err := db.Begin(true)
-defer tx.Rollback()
-err = tx.Set([]byte("a"), []byte("1"))
-err = tx.Set([]byte("b"), []byte("2"))
-err = tx.Commit()
+```bash
+cargo run --release -- viz
 ```
 
-`Open` creates the database if missing. Only one process may hold the path (`ErrLocked` otherwise). The OS releases the lock on exit or crash.
+This runs the real engine on a simulated disk, slowed down so you can follow each write through the log, memtable and levels, step by step. You can also cut the power and watch it recover. Opening `viz/index.html` directly shows a JavaScript model of the same design.
 
-All `DB` methods are safe for concurrent use. Every read and write runs inside a
-transaction (AUTOCOMMIT for single `Get`/`Set`/`Delete`/`Has`, or explicit
-`Begin` / `Commit` / `Rollback`). Do not use one `Tx` from multiple goroutines.
-One writable transaction at a time (`writeMu`); concurrent readers are OK.
+## Options
 
-| Method | Notes |
-| --- | --- |
-| `Get` | AUTOCOMMIT read tx; copy of value, or `ErrNotFound` |
-| `Set` | AUTOCOMMIT write tx; durable and visible after return when WAL sync is on (default) |
-| `Delete` | AUTOCOMMIT write tx; missing keys are not an error |
-| `Has` | AUTOCOMMIT read tx; existence without copying the value |
-| `Begin` | Start a tx (`writable`); then `Get`/`Set`/`Delete`/`Has` on `Tx` |
-| `Tx.Commit` / `Tx.Rollback` | Apply or discard buffered writes |
-| `Stats` | Path, sequence, committed sequence, pinned readers, live keys, file sizes, approx dead bytes, cache pages, dirty frames |
-| `Close` | Flush, unlock, close files (waits for open tx pins) |
-
-### Transactions (ACID)
-
-DorraDB provides **ACID transactions**:
-
-- **Atomic** — all ops in a tx commit together or not at all; rollback discards. Crash recovery applies a multi-key commit only if its WAL `OpCommit` marker is present.
-- **Consistent** — no torn published state; the app owns higher-level invariants (KV has no schema)
-- **Isolated** — snapshot reads at `Begin`; one writable tx at a time (like SQLite WAL)
-- **Durable** — WAL fsync on each commit unless `DisableSync`
-
-Writes are buffered until `Commit`. Open pins defer vacuum — don’t hold transactions open longer than needed. While read txs stay open continuously, dead space may grow until they end.
-
-### Options
-
-Pass an optional `Options` to tune durability and checkpoints. Zero fields keep `DefaultOptions`:
-
-```go
-db, err := dorradb.Open("app.dorradb", dorradb.Options{
-    WALCheckpointBytes:    32 << 20,
-    WALCheckpointInterval: 60 * time.Second,
-    DisableSync:           true, // skip WAL fsync (faster, less durable)
-    CachePages:            512,
-    VacuumDeadBytes:       16 << 20,
-})
-```
+Sizes and L0 limits default to the same values as in RocksDB. To use less memory, lower `memtable_bytes` and `table_bytes` to a few megabytes and set `l1_bytes` to four times that.
 
 | Field | Default | Meaning |
-| --- | --- | --- |
-| `WALCheckpointBytes` | 8 MiB | Checkpoint when WAL growth reaches this size |
-| `WALCheckpointInterval` | 30s | Checkpoint after this long with mutations |
-| `DisableSync` | `false` | If `true`, skip WAL fsync on commit |
-| `GroupCommitMaxOps` | — | **Deprecated, ignored.** Each transaction commits immediately. |
-| `GroupCommitMaxWait` | — | **Deprecated, ignored.** Each transaction commits immediately. |
-| `CachePages` | 256 | Fixed buffer-pool frames (4 KiB each); min 2 |
-| `VacuumDeadBytes` | 8 MiB | Auto-vacuum after checkpoint when dead bytes reach this; `-1` disables |
+|---|---|---|
+| `sync` | `true` | Fsync the log on every commit. When off, a power cut can lose the latest commits |
+| `memtable_bytes` | 64 MiB | Memtable size that triggers a flush. Memory use can reach twice this |
+| `block_cache_bytes` | 32 MiB | Memory for recently read blocks |
+| `block_bytes` | 4 KiB | Unit of disk reads |
+| `table_bytes` | 64 MiB | Size of the tables compaction writes |
+| `l0_compact_tables` | 4 | L0 tables that trigger compaction |
+| `l0_slowdown_tables` | 20 | L0 tables at which writes slow to 16 MiB/s |
+| `l0_stall_tables` | 36 | L0 tables at which writes stop |
+| `l1_bytes` | 256 MiB | Size of L1 |
+| `max_open_tables` | 128 | Table files open at once |
+| `listener` | none | Called at each step the engine takes |
 
-The buffer pool is fixed-size (`CachePages`); the main file grows in 256 KiB chunks. Keys stay in the RAM index until a future on-disk B-tree.
-
-### Durability
-
-1. Each commit appends its ops plus an `OpCommit` frame to the WAL and fsyncs (unless `DisableSync`).
-2. Then applied to **in-memory pages** (marked dirty) and the RAM version index; then `committedSequence` is published and the call returns.
-3. On open after a crash: scan heap pages into the RAM index, replay committed WAL transactions (stop at the first invalid frame), then checkpoint (flush main + truncate WAL).
-
-Checkpoints **flush dirty pages**, update the meta header, and truncate the WAL. Page addresses stay stable, so reader pins do not block flush. By default checkpoints run at 8 MiB of WAL growth or after 30s with mutations.
-
-Inserts reuse free space on existing heap pages via an in-memory free-space map. Updates and deletes leave old slots until **vacuum**, which runs after checkpoint when `ApproxDeadBytes` exceeds `VacuumDeadBytes`. Vacuum skips (does not block writes) while readers are pinned, and retries when idle; while vacuuming, new pins wait briefly so slots are never half-moved.
-
-### Errors
-
-Check with `errors.Is`:
-
-| Error | When |
-| --- | --- |
-| `ErrNotFound` | `Get` on a missing key |
-| `ErrInvalidKey` | Empty key |
-| `ErrTooLarge` | Key > 1 KiB or value > 4 MiB |
-| `ErrLocked` | Another process holds the advisory lock |
-| `ErrClosed` | Use after `Close` |
-| `ErrTxClosed` | Use of a tx after `Commit` / `Rollback` |
-| `ErrTxNotWritable` | `Set` / `Delete` on a read-only tx |
-| `ErrCorrupt` | Bad magic, mid-file CRC failure, etc. |
-| `ErrUnsupportedVersion` | On-disk `formatVersion` newer than this build |
-| `ErrFatal` | Unrecoverable I/O error; Close and reopen to recover from WAL |
-
-### Limits
-
-- Key: 1–1024 bytes (empty keys rejected)
-- Value: up to 4 MiB
-
-## Testing
+## Command line
 
 ```bash
-go test ./... -short
-go test ./tests/... -race -count=1
-go test ./tests/stress -race
+cargo install --path .
+
+dorradb set name Ada      # '-' as the value reads stdin
+dorradb get name          # exit code 2 if missing
+dorradb delete name
+dorradb scan user:        # keys and values in order
+dorradb status            # sizes and counters; --json for scripts
+dorradb verify            # reads everything and checks it
+dorradb                   # interactive shell
 ```
 
-## CLI
+The database is `./app.dorradb` unless you pass `--db PATH` or set `DORRADB_PATH`.
 
-Interactive shell on `./app.dorradb`:
+## Tests
 
 ```bash
-go run ./cmd/dorradb
+cargo test
+node --test viz/model.test.js
 ```
 
-```text
-dorradb> set name Ada
-saved
-dorradb> get name
-Ada
-dorradb> del name
-deleted
-dorradb> stats
-dorradb> quit
-```
+- `tests/crash.rs` runs a workload on a simulated disk and breaks it at every I/O operation, by power cut and by I/O error. It then checks that every acknowledged commit survived.
+- `tests/model.rs` compares random operations with a `BTreeMap`.
+- `tests/db.rs` covers the public API on the real filesystem.
+- `tests/vfs.rs` tests both filesystems against the same rules.
 
-Path: `--db PATH`, `--db=PATH`, or env `DORRADB_PATH` (default `./app.dorradb`).
+## Benchmarks
 
-One-shot:
+@@BENCH@@
 
-```bash
-go run ./cmd/dorradb set name Ada
-go run ./cmd/dorradb get name
-go run ./cmd/dorradb delete name
-go run ./cmd/dorradb status
-go run ./cmd/dorradb set blob -   # value from stdin
-```
+## Not included
 
-`--json` formats `get` / `status` as JSON. `version` prints `dorradb 0.1.0`.
-
-Exit codes: `0` ok, `1` error, `2` key not found (`get`).
-
-## On-disk format
-
-**`formatVersion = 3`** (reads v2 WALs; v1 append-log files are not readable). Opening a v2 database upgrades it to v3 on the next recovery checkpoint.
-
-**Main file:** fixed **4096-byte pages**. Page 0 is meta (64-byte header + marker): magic `DORA` (`0x41524F44`), file type (main=1), sequence, WAL checkpoint offset, page size, page count, freelist head, header CRC. Data pages use a typed header (`Heap`, `Overflow`; `BTree*` reserved). Heap pages are slotted (`lower`/`upper` free space); large values use overflow page chains. Page ids are implicit (`offset = pageID × 4096`); the buffer pool keeps a `pageID → frame` directory for cached pages only.
-
-**WAL:** little-endian frames with IEEE CRC32 — length-prefixed payload + CRC. Ops: set (1), delete (2), commit (3). A multi-op transaction is applied on recovery only when its `OpCommit` frame is present. Replay stops at the first invalid frame (torn tail or CRC); anything after that is discarded on checkpoint. Newer format versions refuse to open (`ErrUnsupportedVersion`).
-
-## Contributing
-
-Outside PRs are not accepted. Issues, forks, and self-hosting are fine — see [CONTRIBUTING.md](CONTRIBUTING.md).
+SQL, concurrent write transactions, reverse scans and compression.
 
 ## License
 
-[MIT](LICENSE) — Copyright (c) 2026 Valtteri Savonen.
+[MIT](LICENSE)

@@ -1,17 +1,17 @@
 // A small model of DorraDB's LSM design, with no DOM access.
 // Everything advances one step per tick(), so it can be paused, stepped,
-// crashed at any point and tested in Node. One entry stands for ~0.5 MiB.
+// crashed at any point and tested in Node. One entry stands for ~8 MiB.
 (function (root) {
   "use strict";
 
   const CONFIG = {
     keys: 200,
-    memtableEntries: 8, // 4 MiB
-    tableEntries: 8, // 4 MiB
-    maxFrozen: 2,
+    memtableEntries: 8, // 64 MiB
+    tableEntries: 8, // 64 MiB
+    maxFrozen: 1,
     l0Trigger: 4,
-    l0Stall: 8,
-    l1Tables: 4, // 16 MiB; L2 (160 MiB) is the last level here
+    l0Stall: 8, // 36 in the engine; lower here so that it can be seen
+    l1Tables: 4, // 256 MiB; L2 (2.5 GiB) is the last level here
     mergePerTick: 4,
   };
 
@@ -104,7 +104,7 @@
       let reason = null;
       if (this.levels[0].length >= CONFIG.l0Stall) reason = "L0 is full";
       else if (this.memFull() && this.frozen.length >= CONFIG.maxFrozen) {
-        reason = "frozen memtables are waiting to flush";
+        reason = "the frozen memtable is still being flushed";
       }
       if (reason && !this.stalled) this.emit("stall", `Writes stall: ${reason}.`);
       this.stalled = reason;

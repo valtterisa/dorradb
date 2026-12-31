@@ -8,7 +8,7 @@
 //! Durability follows POSIX, the strictest rules we support:
 //! - appended bytes survive power loss only after [`WritableFile::sync`];
 //! - a create, rename or remove survives only after [`Vfs::sync_dir`] on the
-//!   parent directory.
+//!   parent directory, and changes to one directory become durable in order.
 
 mod os;
 mod sim;

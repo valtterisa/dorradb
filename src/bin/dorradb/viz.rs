@@ -25,10 +25,10 @@ const KEYS: u64 = 200;
 /// About 8 entries per memtable and per table, like the model in the page.
 fn options() -> Options {
     Options {
-        memtable_bytes: 560,
-        block_bytes: 64,
-        table_bytes: 230,
-        l1_bytes: 1700,
+        memtable_bytes: 1040,
+        block_bytes: 48,
+        table_bytes: 128,
+        l1_bytes: 1100,
         l0_compact_tables: 4,
         l0_stall_tables: 8,
         ..Options::default()

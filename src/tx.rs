@@ -310,6 +310,9 @@ impl WriteTx<'_> {
             buffer,
         } = self;
         drop(snapshot); // don't keep files alive while waiting for compaction
-        db.commit(&mut writer, buffer.into_iter().collect())
+        db.commit(
+            &mut writer,
+            buffer.iter().map(|(k, v)| (&**k, v.as_deref())),
+        )
     }
 }

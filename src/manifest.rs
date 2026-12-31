@@ -115,8 +115,10 @@ impl Manifest {
         Self::decode(&data).map(Some)
     }
 
-    /// Durably replaces the manifest on disk. Files it names must already be
-    /// synced, along with their directory entries.
+    /// Durably replaces the manifest on disk. The files it names must already
+    /// be synced. Their directory entries needn't be: the one directory sync
+    /// here covers them, and filesystems make changes to a directory durable in
+    /// the order they were made, so the new manifest can't appear before them.
     pub fn store(&self, vfs: &dyn Vfs, dir: &Path) -> Result<()> {
         let temp = dir.join(TEMP_NAME);
         match vfs.remove(&temp) {

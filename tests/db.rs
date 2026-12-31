@@ -3,7 +3,7 @@
 mod common;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{fs, thread};
 
 use common::{Rng, contents, open, tiny};
@@ -223,7 +223,7 @@ fn compaction_keeps_levels_in_shape_and_removes_deleted_data() {
         tables,
         "obsolete tables left behind"
     );
-    assert_eq!(names(&path, ".wal").len(), 1);
+    assert_eq!(names(&path, ".wal").len(), 2); // the active one and the next
 
     let old = db.begin_read();
     let live = old.iter().count();
@@ -273,6 +273,28 @@ fn delete_markers_and_what_they_hide_both_disappear() {
     }
     db.compact().unwrap();
     assert_eq!(db.stats().table_bytes(), 0);
+}
+
+#[test]
+fn writes_slow_down_when_l0_is_crowded() {
+    let time = |l0_slowdown_tables| {
+        let opts = Options {
+            l0_compact_tables: 100,
+            l0_slowdown_tables,
+            ..Options::default()
+        };
+        let db = open(&SimFs::new(), opts).unwrap();
+        db.set("a", "b").unwrap();
+        db.compact().unwrap(); // makes one L0 table
+        let start = Instant::now();
+        for _ in 0..32 {
+            db.set("key", [0; 100 << 10]).unwrap(); // 3.1 MiB in total
+        }
+        start.elapsed()
+    };
+    let slow = time(1);
+    assert!(slow >= Duration::from_millis(180), "{slow:?}");
+    assert!(time(2) < slow / 2);
 }
 
 #[test]
@@ -341,7 +363,9 @@ fn a_missing_log_is_reported() {
     db.set("a", "1").unwrap();
     db.close().unwrap();
     // Skip a commit number by editing the log out from under it.
-    let wal = path.join(&names(&path, ".wal")[0]);
+    let mut wals = names(&path, ".wal");
+    wals.sort(); // the last may be an empty one, prepared in advance
+    let wal = path.join(&wals[0]);
     let data = fs::read(&wal).unwrap();
     let record = data[20..].to_vec();
     fs::write(&wal, [data, record].concat()).unwrap();

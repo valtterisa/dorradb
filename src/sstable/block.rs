@@ -2,21 +2,18 @@
 //!
 //! ```text
 //! entry*  | offset u32 * count | count u32
-//! entry:  key_len u16 | kind u8 | seq u64 | value_len u32 | key | value
+//! entry:  key_len | value_len + 1, or 0 for a delete marker | seq | key | value
 //! ```
 //!
-//! The offsets make binary search possible within the block.
+//! The numbers in an entry are varints. The offsets make binary search possible
+//! within the block.
 
 use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::Arc;
 
 use crate::error::{Result, corrupt};
-use crate::slice::{Entry, Reader, Slice};
-
-const DELETE: u8 = 0;
-const SET: u8 = 1;
-const ENTRY_HEADER: usize = 15;
+use crate::slice::{Entry, Reader, Slice, put_varint};
 
 #[derive(Default)]
 pub struct BlockBuilder {
@@ -27,13 +24,11 @@ pub struct BlockBuilder {
 impl BlockBuilder {
     pub fn add(&mut self, key: &[u8], seq: u64, value: Option<&[u8]>) {
         self.offsets.push(self.buf.len() as u32);
-        self.buf.extend((key.len() as u16).to_le_bytes());
-        self.buf.push(if value.is_some() { SET } else { DELETE });
-        self.buf.extend(seq.to_le_bytes());
-        let value = value.unwrap_or(&[]);
-        self.buf.extend((value.len() as u32).to_le_bytes());
+        put_varint(&mut self.buf, key.len() as u64);
+        put_varint(&mut self.buf, value.map_or(0, |v| v.len() as u64 + 1));
+        put_varint(&mut self.buf, seq);
         self.buf.extend(key);
-        self.buf.extend(value);
+        self.buf.extend(value.unwrap_or(&[]));
     }
 
     pub fn size(&self) -> usize {
@@ -108,22 +103,15 @@ impl Block {
     fn try_find(&self, i: usize) -> Option<Found> {
         let start = Reader(&self.data[self.offsets + i * 4..]).u32()? as usize;
         let mut r = Reader(self.data.get(start..self.offsets)?);
-        let key_len = r.u16()? as usize;
-        let kind = r.u8()?;
-        let seq = r.u64()?;
-        let value_len = r.u32()? as usize;
-        r.take(key_len.checked_add(value_len)?)?;
-        let key = start + ENTRY_HEADER..start + ENTRY_HEADER + key_len;
-        let value = key.end..key.end + value_len;
-        Some(Found {
-            key,
-            seq,
-            value: match kind {
-                SET => Some(value),
-                DELETE => None,
-                _ => return None,
-            },
-        })
+        let key_len = r.varint()? as usize;
+        let value_len = r.varint()?.checked_sub(1).map(|n| n as usize);
+        let seq = r.varint()?;
+        let from = self.offsets - r.0.len();
+        r.take(key_len)?;
+        r.take(value_len.unwrap_or(0))?;
+        let key = from..from + key_len;
+        let value = value_len.map(|n| key.end..key.end + n);
+        Some(Found { key, seq, value })
     }
 
     pub fn entry(&self, i: usize) -> Result<Entry> {

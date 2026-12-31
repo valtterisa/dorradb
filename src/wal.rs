@@ -11,8 +11,10 @@
 //! Sequence numbers go up by exactly one per record, across files too. That
 //! lets replay notice a missing record or file.
 
+use std::sync::Arc;
+
 use crate::error::{Error, Result, corrupt};
-use crate::slice::{Entry, Reader};
+use crate::slice::{Entry, Reader, Slice};
 
 const MAGIC: &[u8; 8] = b"DORRAWAL";
 const VERSION: u32 = 1;
@@ -34,27 +36,47 @@ pub fn header(synced: bool) -> Vec<u8> {
     out
 }
 
-/// Replaces the contents of `out` with one record.
-pub fn encode(out: &mut Vec<u8>, seq: u64, entries: &[Entry]) -> Result<()> {
-    out.clear();
-    out.extend([0; RECORD_HEADER]);
+/// Builds one record. The returned entries point into it, so the bytes written
+/// to the log are the same ones the memtable then keeps.
+pub fn encode<'a>(
+    seq: u64,
+    writes: impl ExactSizeIterator<Item = (&'a [u8], Option<&'a [u8]>)>,
+) -> Result<(Arc<Vec<u8>>, Vec<Entry>)> {
+    let count = u32::try_from(writes.len()).map_err(|_| Error::TooLarge)?;
+    let mut out = vec![0; RECORD_HEADER];
     out.extend(seq.to_le_bytes());
-    let count = u32::try_from(entries.len()).map_err(|_| Error::TooLarge)?;
     out.extend(count.to_le_bytes());
-    for e in entries {
-        out.push(if e.value.is_some() { SET } else { DELETE });
-        out.extend((e.key.len() as u16).to_le_bytes());
-        out.extend_from_slice(&e.key);
-        if let Some(value) = &e.value {
+    let mut ranges = Vec::with_capacity(writes.len());
+    for (key, value) in writes {
+        out.reserve(7 + key.len() + value.map_or(0, <[u8]>::len));
+        out.push(if value.is_some() { SET } else { DELETE });
+        out.extend((key.len() as u16).to_le_bytes());
+        out.extend(key);
+        let key = out.len() - key.len()..out.len();
+        let value = value.map(|value| {
             out.extend((value.len() as u32).to_le_bytes());
-            out.extend_from_slice(value);
+            out.extend(value);
+            out.len() - value.len()..out.len()
+        });
+        ranges.push((key, value));
+        if out.len() > u32::MAX as usize {
+            return Err(Error::TooLarge);
         }
     }
-    let len = u32::try_from(out.len() - RECORD_HEADER).map_err(|_| Error::TooLarge)?;
+    let len = (out.len() - RECORD_HEADER) as u32;
     out[..4].copy_from_slice(&len.to_le_bytes());
     let crc = checksum(&out[..4], &out[RECORD_HEADER..]);
     out[4..8].copy_from_slice(&crc.to_le_bytes());
-    Ok(())
+
+    let out = Arc::new(out);
+    let slice = |range| Slice::new(out.clone(), range);
+    let entries = ranges.into_iter().map(|(key, value)| Entry {
+        key: slice(key),
+        seq,
+        value: value.map(slice),
+    });
+    let entries = entries.collect();
+    Ok((out, entries))
 }
 
 fn checksum(len: &[u8], payload: &[u8]) -> u32 {
@@ -110,26 +132,41 @@ pub fn is_empty(data: &[u8]) -> bool {
     data.len() <= HEADER_LEN
 }
 
-/// Feeds every transaction to `apply` and returns the last sequence number.
+/// How far [`replay`] got.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Replayed {
+    /// The last sequence number that is known to be good.
+    pub last: u64,
+    /// False if a crash cut the log off here. Later logs must be ignored.
+    pub complete: bool,
+}
+
+/// Feeds every transaction to `apply`.
 ///
 /// `last` is the sequence number before this file. `newest` says that nothing
 /// was logged after it, so a damaged tail means a crash cut off a commit that
 /// was never acknowledged. Any other damage is reported as corruption.
+///
+/// Logs written without syncing are different. The OS may have saved any parts
+/// of them, so replay just stops at the first thing that is missing or damaged.
 pub fn replay(
     name: &str,
     data: &[u8],
     newest: bool,
     mut last: u64,
     mut apply: impl FnMut(Vec<Entry>),
-) -> Result<u64> {
+) -> Result<Replayed> {
     let mut r = Reader(data);
     let magic = r.take(8);
     let (version, flags, crc) = (r.u32(), r.u32(), r.u32());
     let sum = data.get(..HEADER_LEN - 4).map(crc32fast::hash);
     if magic != Some(MAGIC) || crc.is_none() || crc != sum {
-        // The header is synced before the first record is written.
-        if newest && is_empty(data) {
-            return Ok(last);
+        // The header is synced before the first record is written, so this log
+        // was never used. If it was and lost its records, the numbers in the
+        // next log won't follow on.
+        if is_empty(data) {
+            let complete = true;
+            return Ok(Replayed { last, complete });
         }
         return corrupt(format!("{name}: bad header"));
     }
@@ -140,23 +177,32 @@ pub fn replay(
 
     let mut at = HEADER_LEN;
     while at < data.len() {
-        let Some((seq, entries, len)) = decode(&data[at..]) else {
-            // With synced commits, a good record after a bad one proves the bad
-            // one was once acknowledged. Without, the OS may have written the
-            // file out of order, so nothing can be concluded.
-            if !newest || (synced && contains_record(&data[at + 1..], last + 2)) {
+        match decode(&data[at..]) {
+            Some((seq, entries, len)) if seq == last + 1 => {
+                last = seq;
+                at += len;
+                apply(entries);
+            }
+            _ if !synced => {
+                let complete = false;
+                return Ok(Replayed { last, complete });
+            }
+            Some(_) => return corrupt(format!("{name}: commit {} is missing", last + 1)),
+            // A good record after a bad one proves that the bad one was once
+            // acknowledged.
+            None if !newest || contains_record(&data[at + 1..], last + 2) => {
                 return corrupt(format!("{name}: bad record at byte {at}"));
             }
-            break;
-        };
-        if seq != last + 1 {
-            return corrupt(format!("{name}: commit {} is missing", last + 1));
+            None => {
+                let complete = false;
+                return Ok(Replayed { last, complete });
+            }
         }
-        last = seq;
-        at += len;
-        apply(entries);
     }
-    Ok(last)
+    Ok(Replayed {
+        last,
+        complete: true,
+    })
 }
 
 #[cfg(test)]
@@ -166,22 +212,13 @@ mod tests {
     fn log(synced: bool, n: u64) -> (Vec<u8>, Vec<usize>) {
         let mut data = header(synced);
         let mut ends = vec![data.len()];
-        let mut buf = Vec::new();
         for seq in 1..=n {
-            let entries = [
-                Entry {
-                    key: format!("k{seq}").into_bytes().into(),
-                    seq,
-                    value: Some(vec![seq as u8; 9].into()),
-                },
-                Entry {
-                    key: b"gone".as_slice().into(),
-                    seq,
-                    value: None,
-                },
-            ];
-            encode(&mut buf, seq, &entries).unwrap();
-            data.extend(&buf);
+            let (key, value) = (format!("k{seq}"), [seq as u8; 9]);
+            let writes = [(key.as_bytes(), Some(&value[..])), (b"gone", None)];
+            let (record, entries) = encode(seq, writes.into_iter()).unwrap();
+            assert_eq!(*entries[0].key, *key.as_bytes());
+            assert_eq!(entries[0].value.as_deref(), Some(&value[..]));
+            data.extend(&*record);
             ends.push(data.len());
         }
         (data, ends)
@@ -189,11 +226,11 @@ mod tests {
 
     fn count(data: &[u8], newest: bool) -> Result<u64> {
         let mut n = 0;
-        let last = replay("wal", data, newest, 0, |e| {
+        let got = replay("wal", data, newest, 0, |e| {
             assert_eq!(e.len(), 2);
             n += 1;
         })?;
-        assert_eq!(last, n);
+        assert_eq!(got.last, n);
         Ok(n)
     }
 
@@ -203,7 +240,7 @@ mod tests {
         for cut in 0..=data.len() {
             let whole = ends.iter().filter(|&&e| e <= cut).count().max(1) as u64 - 1;
             assert_eq!(count(&data[..cut], true).unwrap(), whole, "cut {cut}");
-            if !ends.contains(&cut) {
+            if cut > HEADER_LEN && !ends.contains(&cut) {
                 assert!(count(&data[..cut], false).is_err(), "cut {cut}");
             }
         }
@@ -230,6 +267,11 @@ mod tests {
         let (mut data, ends) = log(false, 4);
         data[ends[1] + 10] ^= 1;
         assert_eq!(count(&data, true).unwrap(), 1);
+        assert_eq!(count(&data, false).unwrap(), 1);
+        // A log that lost its end, followed by one that didn't.
+        let next = [&data[..HEADER_LEN], &data[ends[2]..]].concat();
+        let got = replay("wal", &next, true, 1, |_| panic!("applied")).unwrap();
+        assert_eq!((got.last, got.complete), (1, false));
     }
 
     #[test]

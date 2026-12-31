@@ -9,8 +9,9 @@ use crossbeam_skiplist::SkipMap;
 
 use crate::slice::{Entry, Slice};
 
-/// Rough skip-list cost per entry, counted toward the memtable's size.
-const OVERHEAD: usize = 64;
+/// Rough memory cost of an entry besides its key and value: the skip-list node,
+/// the buffer that holds the bytes, and the allocator's rounding.
+const OVERHEAD: usize = 128;
 
 /// Sorted by key, then newest first. One thread inserts while any number read.
 pub struct Memtable {

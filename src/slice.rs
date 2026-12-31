@@ -77,6 +77,15 @@ pub struct Entry {
     pub value: Option<Slice>,
 }
 
+/// Writes `n` so that [`Reader::varint`] can read it.
+pub fn put_varint(out: &mut Vec<u8>, mut n: u64) {
+    while n >= 0x80 {
+        out.push(n as u8 | 0x80);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
 /// Reads fields off the front of a byte string. Returns `None` past the end,
 /// so damaged input can never cause a panic.
 pub struct Reader<'a>(pub &'a [u8]);
@@ -94,6 +103,18 @@ impl<'a> Reader<'a> {
     }
     pub fn u8(&mut self) -> Option<u8> {
         self.array::<1>().map(|b| b[0])
+    }
+    /// Seven bits per byte, low bits first; the high bit means more follow.
+    pub fn varint(&mut self) -> Option<u64> {
+        let mut n = 0;
+        for shift in (0..64).step_by(7) {
+            let b = self.u8()?;
+            n |= u64::from(b & 0x7F) << shift;
+            if b < 0x80 {
+                return Some(n);
+            }
+        }
+        None
     }
     pub fn u16(&mut self) -> Option<u16> {
         self.array().map(u16::from_le_bytes)

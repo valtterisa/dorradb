@@ -120,7 +120,7 @@
     }
 
     onWritesStalled({ l0 }) {
-      return { type: "stall", text: `Writes wait: ${l0 >= 8 ? "L0 is full" : "frozen memtables are waiting to flush"}.` };
+      return { type: "stall", text: `Writes wait: ${l0 >= 8 ? "L0 is full" : "the frozen memtable is still being flushed"}.` };
     }
 
     onTableWritten({ level, table: raw }) {

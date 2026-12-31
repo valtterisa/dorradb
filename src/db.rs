@@ -1,13 +1,16 @@
 //! The engine: opening and recovery, the write path, and background work.
 //!
-//! Locks, in the order they may be taken: `writer`, `tables`, `bg`, `state`.
+//! Locks, in the order they may be taken: `writer`, `next_wal`, `tables`, `bg`,
+//! `state`. Nothing else is locked while holding `queue`.
 
+use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use crate::cache::{BlockCache, TableFiles};
 use crate::error::{Error, Result, corrupt};
@@ -27,7 +30,13 @@ pub const MAX_KEY_LEN: usize = 1024;
 pub const MAX_VALUE_LEN: usize = 4 << 20;
 
 /// Memtables waiting to be flushed before writes have to wait too.
-const MAX_FROZEN: usize = 2;
+const MAX_FROZEN: usize = 1;
+
+/// Write speed when L0 has reached `l0_slowdown_tables`.
+const SLOW_BYTES_PER_SEC: usize = 16 << 20;
+
+/// Stop adding waiting writes to a shared commit at this size.
+const MAX_BATCH_BYTES: usize = 1 << 20;
 
 pub(crate) fn check_key(key: &[u8]) -> Result<()> {
     match key.len() {
@@ -72,6 +81,10 @@ struct Inner {
     next_file: AtomicU64,
 
     writer: Mutex<Writer>,
+    queue: Mutex<Queue>,
+    queue_changed: Condvar,
+    /// An empty log made in advance, so that writers needn't wait for one.
+    next_wal: Mutex<Option<(u64, Box<dyn WritableFile>)>>,
     /// Held while the set of live tables changes. Contains the manifest's
     /// `last_seq` and `oldest_wal`.
     tables: Mutex<(u64, u64)>,
@@ -104,7 +117,36 @@ fn add(counter: &AtomicU64, n: u64) {
 pub(crate) struct Writer {
     wal: Box<dyn WritableFile>,
     seq: u64,
-    record: Vec<u8>,
+    /// Bytes written while slowed down that haven't been waited for yet.
+    owed: usize,
+    /// Logs of frozen memtables that still need syncing if the database is
+    /// closed before they are flushed. Only used when commits aren't synced.
+    unsynced: Vec<(u64, Box<dyn WritableFile>)>,
+}
+
+/// Single writes that are waiting for a leader to commit them.
+#[derive(Default)]
+struct Queue {
+    requests: VecDeque<Request>,
+    has_leader: bool,
+}
+
+/// Steps down when dropped, even if the leader panics, so nobody waits forever.
+struct Leader<'a>(&'a Inner);
+
+impl Drop for Leader<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut queue) = self.0.queue.lock() {
+            queue.has_leader = false;
+        }
+        self.0.queue_changed.notify_all();
+    }
+}
+
+struct Request {
+    key: Slice,
+    value: Option<Slice>,
+    done: Arc<OnceLock<std::result::Result<(), String>>>,
 }
 
 /// A snapshot of sizes and counters. Byte counters start at zero on each open.
@@ -226,21 +268,19 @@ impl Db {
         let (key, value) = (key.as_ref(), value.as_ref());
         check_key(key)?;
         check_value(value)?;
-        let write = vec![(key.into(), Some(value.into()))];
-        self.commit(&mut *self.inner.lock_writer()?, write)
+        self.inner.write_one(key, Some(value))
     }
 
     /// Deletes one key in its own transaction. A missing key is not an error.
     pub fn delete(&self, key: impl AsRef<[u8]>) -> Result<()> {
         check_key(key.as_ref())?;
-        let write = vec![(key.as_ref().into(), None)];
-        self.commit(&mut *self.inner.lock_writer()?, write)
+        self.inner.write_one(key.as_ref(), None)
     }
 
-    pub(crate) fn commit(
+    pub(crate) fn commit<'a>(
         &self,
         writer: &mut Writer,
-        writes: Vec<(Slice, Option<Slice>)>,
+        writes: impl ExactSizeIterator<Item = (&'a [u8], Option<&'a [u8]>)>,
     ) -> Result<()> {
         self.inner.commit(writer, writes)
     }
@@ -306,7 +346,13 @@ impl Db {
     pub fn close(mut self) -> Result<()> {
         self.stop_threads();
         self.inner.check_fatal()?;
-        self.inner.lock_writer()?.wal.sync()?;
+        if !self.inner.opts.sync {
+            let mut writer = self.inner.lock_writer()?;
+            for (_, log) in &mut writer.unsynced {
+                log.sync()?;
+            }
+            writer.wal.sync()?;
+        }
         Ok(())
     }
 
@@ -351,11 +397,11 @@ fn parse_name(name: &str) -> Option<(u64, &str)> {
     (ours && matches!(kind, "wal" | "sst")).then_some((id.parse().ok()?, kind))
 }
 
+/// The log can't be used until its directory has been synced too.
 fn create_wal(vfs: &dyn Vfs, dir: &Path, id: u64, synced: bool) -> Result<Box<dyn WritableFile>> {
     let mut file = vfs.create(&dir.join(wal_name(id)))?;
     file.append(&wal::header(synced))?;
     file.sync()?;
-    vfs.sync_dir(dir)?;
     Ok(file)
 }
 
@@ -467,9 +513,13 @@ fn recover(dir: PathBuf, opts: Options, vfs: Arc<dyn Vfs>) -> Result<Inner> {
     let mut seq = manifest.last_seq;
     for (i, (id, data)) in logs.iter().enumerate() {
         let newest = newest.is_none_or(|n| i >= n);
-        seq = wal::replay(&wal_name(*id), data, newest, seq, |entries| {
+        let replayed = wal::replay(&wal_name(*id), data, newest, seq, |entries| {
             entries.into_iter().for_each(|e| mem.insert(e));
         })?;
+        seq = replayed.last;
+        if !replayed.complete {
+            break;
+        }
     }
     drop(logs);
     if !mem.is_empty() {
@@ -507,8 +557,12 @@ fn recover(dir: PathBuf, opts: Options, vfs: Arc<dyn Vfs>) -> Result<Inner> {
         writer: Mutex::new(Writer {
             wal,
             seq,
-            record: Vec::new(),
+            owed: 0,
+            unsynced: Vec::new(),
         }),
+        next_wal: Mutex::new(None),
+        queue: Mutex::default(),
+        queue_changed: Condvar::new(),
         tables: Mutex::new((seq, wal_id)),
         state: RwLock::new(Arc::new(State {
             mem: Arc::new(Memtable::new(wal_id)),
@@ -636,23 +690,87 @@ impl Inner {
 
     // ---- Writing ----
 
-    fn commit(&self, writer: &mut Writer, writes: Vec<(Slice, Option<Slice>)>) -> Result<()> {
-        if writes.is_empty() {
+    /// Commits a single write. If another thread is already committing one,
+    /// this one joins a queue. When the leader is done, one waiting thread
+    /// becomes the next leader and commits the whole queue at once, so many
+    /// threads share one sync of the log.
+    fn write_one(&self, key: &[u8], value: Option<&[u8]>) -> Result<()> {
+        let mut queue = self.queue.lock().unwrap();
+        if !queue.has_leader && queue.requests.is_empty() {
+            let _leader = self.lead(queue);
+            let mut writer = self.lock_writer()?;
+            return self.commit(&mut writer, std::iter::once((key, value)));
+        }
+        let done = Arc::new(OnceLock::new());
+        queue.requests.push_back(Request {
+            key: key.into(),
+            value: value.map(Into::into),
+            done: done.clone(),
+        });
+        loop {
+            if let Some(result) = done.get() {
+                return result.clone().map_err(Error::Fatal);
+            }
+            if queue.has_leader {
+                queue = self.queue_changed.wait(queue).unwrap();
+            } else {
+                let leader = self.lead(queue);
+                self.commit_queue();
+                drop(leader);
+                queue = self.queue.lock().unwrap();
+            }
+        }
+    }
+
+    /// Makes this thread the leader until the returned guard is dropped.
+    fn lead<'a>(&'a self, mut queue: MutexGuard<'a, Queue>) -> Leader<'a> {
+        queue.has_leader = true;
+        Leader(self)
+    }
+
+    /// Commits waiting requests as one transaction. They are independent, so
+    /// making them atomic together is harmless, and it keeps the rule that the
+    /// log never has more than one unsynced record.
+    fn commit_queue(&self) {
+        // Get the lock first: more requests may arrive while waiting for it.
+        let writer = self.lock_writer();
+        let batch: Vec<Request> = {
+            let requests = &mut self.queue.lock().unwrap().requests;
+            let mut bytes = 0;
+            let fits = requests.iter().take_while(|r| {
+                let before = bytes;
+                bytes += r.key.len() + r.value.as_ref().map_or(0, |v| v.len());
+                before < MAX_BATCH_BYTES
+            });
+            let n = fits.count();
+            requests.drain(..n).collect()
+        };
+        let writes = batch.iter().map(|r| (&*r.key, r.value.as_deref()));
+        let result = writer
+            .and_then(|mut writer| self.commit(&mut writer, writes))
+            .map_err(|e| e.to_string());
+        for r in &batch {
+            let _ = r.done.set(result.clone());
+        }
+    }
+
+    fn commit<'a>(
+        &self,
+        writer: &mut Writer,
+        writes: impl ExactSizeIterator<Item = (&'a [u8], Option<&'a [u8]>)>,
+    ) -> Result<()> {
+        if writes.len() == 0 {
             return Ok(());
         }
         self.make_room(writer)?;
 
         let seq = writer.seq + 1;
-        let entries: Vec<_> = writes
-            .into_iter()
-            .map(|(key, value)| Entry { key, seq, value })
-            .collect();
-        wal::encode(&mut writer.record, seq, &entries)?;
+        let (record, entries) = wal::encode(seq, writes)?;
 
         let state = self.state();
         let wal = state.mem.wal_id;
         // Even a partly written record makes the log unusable.
-        let logged = writer.wal.append(&writer.record).and_then(|()| {
+        let logged = writer.wal.append(&record).and_then(|()| {
             self.emit(|| Event::WalAppended {
                 wal,
                 seq,
@@ -673,15 +791,23 @@ impl Inner {
         let size = |e: &Entry| e.key.len() + e.value.as_ref().map_or(0, |v| v.len());
         let user_bytes: usize = entries.iter().map(size).sum();
         add(&self.counters.user_bytes, user_bytes as u64);
-        add(&self.counters.wal_bytes, writer.record.len() as u64);
+        add(&self.counters.wal_bytes, record.len() as u64);
         for e in entries {
             state.mem.insert(e);
         }
         // One store publishes the whole transaction.
         self.visible.store(seq, Ordering::Release);
         self.emit(|| Event::Committed { seq });
-        // Don't hold on to the buffer of an unusually large transaction.
-        writer.record.shrink_to(1 << 20);
+
+        if state.version.levels[0].len() >= self.opts.l0_slowdown_tables {
+            // Sleeping is imprecise, so save up for a few milliseconds of it.
+            writer.owed += record.len();
+            if writer.owed >= SLOW_BYTES_PER_SEC / 200 {
+                let seconds = writer.owed as f64 / SLOW_BYTES_PER_SEC as f64;
+                thread::sleep(Duration::from_secs_f64(seconds));
+                writer.owed = 0;
+            }
+        }
         Ok(())
     }
 
@@ -710,22 +836,29 @@ impl Inner {
 
     /// Hands the active memtable to the flush thread and starts a new one.
     fn freeze(&self, writer: &mut Writer) -> Result<()> {
-        let id = self.new_file_id();
-        // The old log must be complete before a newer one exists: recovery
-        // forgives a damaged tail only in the last log.
-        let new_wal = writer
-            .wal
-            .sync()
-            .map_err(Error::from)
-            .and_then(|()| create_wal(&*self.vfs, &self.dir, id, self.opts.sync));
-        match new_wal {
-            Ok(wal) => writer.wal = wal,
-            Err(e) => {
-                self.fail(format!("starting a new log: {e}"));
-                return Err(e);
-            }
+        let next = {
+            let mut next = self.next_wal.lock().unwrap();
+            next.take().map_or_else(
+                || {
+                    let new = self.new_wal()?;
+                    self.vfs.sync_dir(&self.dir)?;
+                    Ok(new)
+                },
+                Ok,
+            )
+        };
+        let (id, wal) = next.inspect_err(|e: &Error| {
+            self.fail(format!("starting a new log: {e}"));
+        })?;
+        let old = std::mem::replace(&mut writer.wal, wal);
+        let state = self.state();
+        let frozen = state.mem.wal_id;
+        if !self.opts.sync {
+            let waiting = |id: u64| state.frozen.iter().any(|m| m.wal_id == id);
+            writer.unsynced.retain(|(id, _)| waiting(*id));
+            writer.unsynced.push((frozen, old));
         }
-        let frozen = self.state().mem.wal_id;
+        drop(state);
         self.emit(|| Event::MemtableFrozen { frozen, wal: id });
         self.update_state(|s| {
             let mut frozen = s.frozen.clone();
@@ -771,9 +904,17 @@ impl Inner {
         Ok(())
     }
 
+    /// Call with `next_wal` locked. Recovery replays logs in number order, so
+    /// two threads must not be able to create logs and use them the other way
+    /// around.
+    fn new_wal(&self) -> Result<(u64, Box<dyn WritableFile>)> {
+        let id = self.new_file_id();
+        let wal = create_wal(&*self.vfs, &self.dir, id, self.opts.sync)?;
+        Ok((id, wal))
+    }
+
     fn compact_loop(&self) -> Result<()> {
-        let mut cursors = Default::default();
-        while let Some(job) = self.wait_for_job(|s| s.version.pick(&self.opts, &mut cursors)) {
+        while let Some(job) = self.wait_for_job(|s| s.version.pick(&self.opts)) {
             self.compact(job)?;
             self.job_done();
         }
@@ -794,9 +935,14 @@ impl Inner {
     fn flush(&self, mem: &Arc<Memtable>) -> Result<()> {
         let id = self.new_file_id();
         let table = write_memtable(mem, id, &self.files, &self.cache, &self.opts)?;
-        self.vfs.sync_dir(&self.dir)?;
         add(&self.counters.flushed_bytes, table.meta.size);
         self.emit_table(0, &table)?;
+        // Make the next log now, so that storing the manifest syncs it as well.
+        let mut next_wal = self.next_wal.lock().unwrap();
+        let new_wal = match *next_wal {
+            None => Some(self.new_wal()?),
+            Some(_) => None,
+        };
 
         let mut tables = self.tables.lock().unwrap();
         let state = self.state();
@@ -806,6 +952,8 @@ impl Inner {
         drop(state);
         self.store_manifest(&version, last_seq, oldest_wal)?;
         *tables = (last_seq, oldest_wal);
+        *next_wal = next_wal.take().or(new_wal);
+        drop(next_wal);
         self.update_state(|s| State {
             mem: s.mem.clone(),
             frozen: s.frozen[1..].to_vec(),
@@ -916,7 +1064,6 @@ impl Inner {
         if let Some((builder, _)) = current {
             outputs.push(self.finish_output(builder, to)?);
         }
-        self.vfs.sync_dir(&self.dir)?;
         Ok(Some(outputs))
     }
 

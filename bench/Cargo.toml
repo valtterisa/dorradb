@@ -1,0 +1,16 @@
+[package]
+name = "dorradb-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Kept out of the main crate so DorraDB never needs RocksDB's C++ build.
+[workspace]
+
+[dependencies]
+dorradb = { path = ".." }
+rocksdb = { version = "*", default-features = false }
+tempfile = "3"
+
+[profile.release]
+debug = 1

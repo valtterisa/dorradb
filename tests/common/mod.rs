@@ -12,7 +12,7 @@ pub type Map = BTreeMap<Vec<u8>, Vec<u8>>;
 /// Sizes so small that a few dozen writes reach L2 and beyond.
 pub fn tiny() -> Options {
     Options {
-        memtable_bytes: 700,
+        memtable_bytes: 1200,
         block_bytes: 64,
         table_bytes: 300,
         l1_bytes: 1500,

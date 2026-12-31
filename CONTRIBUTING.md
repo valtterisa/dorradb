@@ -15,8 +15,8 @@ That means:
 Useful reports include:
 
 - What you expected vs what happened
-- Steps to reproduce (CLI commands or a short Go snippet)
-- OS (Linux / Windows), Go version, DorraDB commit or tag if you have one
+- Steps to reproduce (CLI commands or a short Rust snippet)
+- OS, Rust version, DorraDB commit or tag if you have one
 
 Discussion on design or docs gaps is fine. An issue is not a path to merge your code upstream.
 
@@ -25,7 +25,7 @@ Discussion on design or docs gaps is fine. An issue is not a path to merge your 
 The project is [MIT](LICENSE). You can:
 
 - **Fork** the repo and change anything for your own use or product
-- **Clone** and build locally (`go run ./cmd/dorradb`, or import `"dorradb"`)
+- **Clone** and build locally (`cargo run --release`, or add the crate as a git dependency)
 - **Self-host** the CLI or embed the library with no account, CLA, or upstream approval
 
 Your fork is yours. Changes there stay there unless the maintainer independently reimplements something similar.
