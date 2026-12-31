@@ -376,13 +376,13 @@ fn a_missing_log_is_reported() {
 }
 
 #[test]
-fn old_go_database_is_refused_and_untouched() {
+fn a_file_at_the_path_is_refused_and_untouched() {
     let (dir, _) = temp();
     let path = dir.path().join("app.dorradb");
-    fs::write(&path, b"DORA and the rest").unwrap();
-    let result = Db::open(&path, Options::default());
-    assert!(matches!(result, Err(Error::UnsupportedVersion(_))));
-    assert_eq!(fs::read(&path).unwrap(), b"DORA and the rest");
+    fs::write(&path, b"something else").unwrap();
+    assert!(Db::open(&path, Options::default()).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"something else");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
 #[test]

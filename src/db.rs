@@ -201,7 +201,6 @@ impl Db {
     /// Like [`open`](Db::open), on a filesystem other than the OS one.
     pub fn open_with(path: impl AsRef<Path>, opts: Options, vfs: Arc<dyn Vfs>) -> Result<Db> {
         let dir = path.as_ref().to_path_buf();
-        refuse_old_format(&*vfs, &dir)?;
         vfs.create_dir_all(&dir)?;
         let lock = vfs.lock(&dir.join("LOCK")).map_err(|e| match e.kind() {
             ErrorKind::WouldBlock => Error::Locked,
@@ -369,21 +368,6 @@ impl Drop for Db {
     fn drop(&mut self) {
         self.stop_threads();
     }
-}
-
-/// The Go version kept everything in a single file at the same path.
-fn refuse_old_format(vfs: &dyn Vfs, path: &Path) -> Result<()> {
-    let mut magic = [0; 4];
-    if let Ok(file) = vfs.open(path)
-        && file.read_exact_at(&mut magic, 0).is_ok()
-        && &magic == b"DORA"
-    {
-        return Err(Error::UnsupportedVersion(format!(
-            "{} is a single-file database from DorraDB 0.1 (Go)",
-            path.display()
-        )));
-    }
-    Ok(())
 }
 
 fn wal_name(id: u64) -> String {

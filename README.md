@@ -10,8 +10,6 @@ An embedded key-value store in Rust with ACID transactions, built as a log-struc
 
 **Outside pull requests are not accepted.** [Issues](https://github.com/valtterisa/dorradb/issues) are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-The earlier Go version is at the `go-final` tag. Its database files can't be opened by this version.
-
 ## Use it
 
 ```toml
