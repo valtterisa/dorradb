@@ -66,20 +66,22 @@ impl Version {
         Ok(())
     }
 
+    /// The tables that could hold `key`, with their level, newest data first.
+    pub fn candidates(&self, key: &[u8]) -> impl Iterator<Item = (usize, &Arc<Table>)> {
+        let l0 = self.levels[0].iter().rev().filter(move |t| t.covers(key));
+        let deeper = self.levels.iter().enumerate().skip(1);
+        let deeper = deeper.filter_map(move |(n, level)| {
+            let table = overlapping(level, key, key).first()?;
+            Some((n, table))
+        });
+        l0.map(|t| (0, t)).chain(deeper)
+    }
+
     /// The outer `None` means no table has the key; the inner one is a delete
     /// marker.
     pub fn get(&self, key: &[u8]) -> Result<Option<Option<Slice>>> {
-        for table in self.levels[0].iter().rev() {
-            if table.covers(key)
-                && let Some(found) = table.get(key)?
-            {
-                return Ok(Some(found));
-            }
-        }
-        for level in &self.levels[1..] {
-            if let Some(table) = overlapping(level, key, key).first()
-                && let Some(found) = table.get(key)?
-            {
+        for (_, table) in self.candidates(key) {
+            if let Some(found) = table.get(key)? {
                 return Ok(Some(found));
             }
         }

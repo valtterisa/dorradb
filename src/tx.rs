@@ -27,6 +27,36 @@ impl Snapshot {
         Ok(self.state.version.get(key)?.flatten())
     }
 
+    fn explain(&self, key: &[u8]) -> Result<(Option<Slice>, Vec<Probe>)> {
+        let mut probes = Vec::new();
+        let State { mem, frozen, .. } = &*self.state;
+        let frozen = frozen.iter().rev();
+        let memtables = std::iter::once((Place::Memtable, mem))
+            .chain(frozen.map(|m| (Place::FrozenMemtable { wal: m.wal_id }, m)));
+        for (place, m) in memtables {
+            let found = m.get(key, self.seq);
+            probes.push(Probe::new(place, &found));
+            if let Some(value) = found {
+                return Ok((value, probes));
+            }
+        }
+        for (level, table) in self.state.version.candidates(key) {
+            let id = table.meta.id;
+            let place = Place::Table { level, id };
+            if !table.may_contain(key) {
+                let outcome = Outcome::Filtered;
+                probes.push(Probe { place, outcome });
+                continue;
+            }
+            let found = table.get(key)?;
+            probes.push(Probe::new(place, &found));
+            if let Some(value) = found {
+                return Ok((value, probes));
+            }
+        }
+        Ok((None, probes))
+    }
+
     fn range<'a>(
         &'a self,
         buffer: Option<&'a Buffer>,
@@ -68,6 +98,42 @@ impl Snapshot {
             end,
             done: false,
         }
+    }
+}
+
+/// One place a lookup checked, from [`ReadTx::explain`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Probe {
+    pub place: Place,
+    pub outcome: Outcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    Memtable,
+    FrozenMemtable { wal: u64 },
+    Table { level: usize, id: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Found,
+    /// Found a delete marker, which ends the search.
+    Deleted,
+    /// Looked and didn't find it. For a table, the Bloom filter was wrong.
+    Missing,
+    /// The table's Bloom filter ruled the key out without a disk read.
+    Filtered,
+}
+
+impl Probe {
+    fn new(place: Place, found: &Option<Option<Slice>>) -> Self {
+        let outcome = match found {
+            Some(Some(_)) => Outcome::Found,
+            Some(None) => Outcome::Deleted,
+            None => Outcome::Missing,
+        };
+        Self { place, outcome }
     }
 }
 
@@ -142,6 +208,13 @@ impl ReadTx<'_> {
     pub fn contains(&self, key: impl AsRef<[u8]>) -> Result<bool> {
         check_key(key.as_ref())?;
         Ok(self.snapshot.get(key.as_ref())?.is_some())
+    }
+
+    /// Like [`get`](Self::get), but also lists every place it looked, in order.
+    pub fn explain(&self, key: impl AsRef<[u8]>) -> Result<(Option<Vec<u8>>, Vec<Probe>)> {
+        check_key(key.as_ref())?;
+        let (value, probes) = self.snapshot.explain(key.as_ref())?;
+        Ok((value.map(|v| v.to_vec()), probes))
     }
 
     /// Pairs with keys in `range`, such as `"a".."b"` or `"a"..`.

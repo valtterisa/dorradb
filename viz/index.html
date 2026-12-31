@@ -16,6 +16,7 @@
   body { margin: 0; background: var(--page); color: var(--ink); font: 15px/1.5 system-ui, sans-serif; }
   main { max-width: 1240px; margin: 0 auto; padding: 24px 20px 48px; }
   h1 { font-size: 24px; line-height: 1.2; margin: 0 0 4px; letter-spacing: -.01em; }
+  code { font-family: var(--mono); font-size: .9em; }
   h2 { font-size: 15px; margin: 0 0 10px; }
   p { margin: 0; }
   .note { color: var(--ink-soft); max-width: 75ch; }
@@ -64,7 +65,7 @@
 <body>
 <main>
   <h1>How a write moves through DorraDB</h1>
-  <p class="note">Every write is saved to the log on disk first, then to the memtable in RAM. Full memtables become sorted tables, and compaction merges those downward. This page runs a small JavaScript model of the design; it isn't connected to the Rust engine yet.</p>
+  <p class="note">Every write is saved to the log on disk first, then to the memtable in RAM. Full memtables become sorted tables, and compaction merges those downward. <span id="source">This page runs a small JavaScript model of the design. To watch the real engine instead, run <code>cargo run --release -- viz</code>.</span></p>
 
   <div class="bar">
     <button class="main" id="play">Pause</button>
@@ -119,6 +120,7 @@
 </main>
 
 <script src="model.js"></script>
+<script src="live.js"></script>
 <script>
 "use strict";
 const { Model, CONFIG, name, keyName } = LSM;
@@ -133,6 +135,10 @@ const LEFT = 190, RIGHT = 1180, KEY_W = (RIGHT - LEFT) / CONFIG.keys;
 const x = (key) => LEFT + (key + 0.5) * KEY_W;
 const Y = { mem: 40, frozen: 104, disk: 158, wal: 184, l0: 236, l1: 384, l2: 456, axis: 534, end: 560 };
 const L0_STEP = 16;
+
+// Served by `dorradb viz`, the page shows the real engine; otherwise the model.
+const LIVE = location.protocol.startsWith("http") && document.documentElement.hasAttribute("data-live");
+const send = (path) => fetch(path).then((r) => r.json());
 
 let model, playing = true, timer, probe = null, places = new Map(), log = [];
 
@@ -161,7 +167,7 @@ function draw() {
   el("rect", { x: 0, y: Y.disk, width: 1200, height: Y.end - Y.disk, fill: "var(--disk)" }, scene);
   el("text", { x: 1184, y: 20, "text-anchor": "end", fill: "var(--ink-soft)" }, scene, "RAM: lost when the power goes");
   el("text", { x: 1184, y: Y.disk + 18, "text-anchor": "end", fill: "var(--pale-soft)" }, scene,
-    `Disk: manifest v${m.manifest.version}, needs WAL ${name(m.manifest.oldestWal)} onward`);
+    `Disk: ${m.manifest.version ? `manifest v${m.manifest.version}` : "the manifest"}${LIVE ? "" : ","} needs WAL ${name(m.manifest.oldestWal)} onward`);
 
   label(Y.mem + 12, "Memtable", `${m.mem.entries.length} / ${CONFIG.memtableEntries} entries`, false);
   memtable(m.mem, "mem", Y.mem, 44);
@@ -335,6 +341,7 @@ function feed() {
 }
 
 function tick() {
+  if (LIVE) return send("/step");
   feed();
   const before = places;
   show(model.tick(), before);
@@ -342,6 +349,7 @@ function tick() {
 
 function schedule() {
   clearTimeout(timer);
+  if (LIVE) return send(playing ? `/play?ms=${TICK_MS[$("speed").value]}` : "/pause");
   if (playing) timer = setTimeout(() => { tick(); schedule(); }, TICK_MS[$("speed").value]);
 }
 
@@ -351,8 +359,34 @@ function setPlaying(on) {
   schedule();
 }
 
+let stream, pending = [], frame = 0;
+
+/** Starts a new database in the server and follows its events. */
+function connect() {
+  stream?.close();
+  stream = new EventSource("/events");
+  stream.onopen = () => { fresh(); send(`/load?n=${$("load").value}`); schedule(); };
+  stream.onerror = () => { $("now").textContent = "Lost the connection to dorradb viz. Is it still running?"; };
+  stream.onmessage = ({ data }) => {
+    const shown = model.apply(JSON.parse(data));
+    if (shown) pending.push(shown);
+    // Several threads can report at once; draw them together.
+    frame ||= requestAnimationFrame(() => {
+      frame = 0;
+      const events = pending;
+      pending = [];
+      show(events, places);
+    });
+  };
+}
+
 function reset() {
-  model = new Model();
+  if (LIVE) connect();
+  else fresh();
+}
+
+function fresh() {
+  model = LIVE ? new LiveModel() : new Model();
   probe = null;
   log = [];
   $("log").replaceChildren();
@@ -364,8 +398,33 @@ function reset() {
 
 function read(key) {
   const box = $("read");
+  if (LIVE) return readLive(key, box);
   if (model.recovering) { box.textContent = "The database is recovering. Try again in a moment."; return; }
   probe = model.get(key);
+  showRead(key, box);
+}
+
+async function readLive(key, box) {
+  const got = await send(`/get?key=${key}`);
+  if (got.recovering || got.error) {
+    box.textContent = got.error ?? "The database is recovering. Try again in a moment.";
+    return;
+  }
+  const NOTES = {
+    found: ["hit", "found"], deleted: ["hit", "found a delete marker"],
+    filtered: ["skip", "Bloom filter: not here, no disk read"],
+  };
+  const steps = got.probes.map(({ at, level, outcome }) => {
+    const [result, note] = NOTES[outcome] ?? ["miss", level < 0 ? "not here" : "read one block, false positive"];
+    const label = level >= 0 ? `L${level} table ${name(at.split(":")[1])}` : at === "mem" ? "Memtable" : "Frozen memtable";
+    return { at, label, result, note };
+  });
+  const deleted = got.probes.at(-1)?.outcome === "deleted";
+  probe = { key, steps, found: got.value !== null, entry: got.value !== null || deleted ? { value: got.value } : null };
+  showRead(key, box);
+}
+
+function showRead(key, box) {
   const list = document.createElement("ol");
   probe.steps.forEach((s, i) => {
     const li = document.createElement("li");
@@ -384,26 +443,35 @@ function read(key) {
 $("play").onclick = () => setPlaying(!playing);
 $("step").onclick = () => { setPlaying(false); tick(); };
 $("skip").onclick = () => {
+  if (LIVE) return send("/skip?n=150");
   const events = [];
   for (let i = 0; i < 150; i++) { feed(); events.push(...model.tick()); }
   show(events.map((e) => ({ ...e, moves: [] })), places);
 };
 $("speed").oninput = schedule;
-$("reset").onclick = () => { reset(); schedule(); };
-$("crash").onclick = () => { probe = null; show(model.crash(), places); schedule(); };
+$("load").onchange = () => { if (LIVE) send(`/load?n=${$("load").value}`); };
+$("reset").onclick = () => { reset(); if (!LIVE) schedule(); };
+$("crash").onclick = () => {
+  probe = null;
+  if (LIVE) return send("/crash");
+  show(model.crash(), places);
+  schedule();
+};
 $("form").onsubmit = (event) => {
   event.preventDefault();
   const key = Number($("key").value), op = event.submitter?.value ?? "get";
   if (op === "get") return read(key);
   if (model.recovering) { $("read").textContent = "The database is recovering. Try again in a moment."; return; }
   probe = null;
-  model.commit([op === "del" ? { key, del: true } : { key, value: $("value").value }]);
+  if (LIVE) send(op === "del" ? `/delete?key=${key}` : `/set?key=${key}&value=${encodeURIComponent($("value").value)}`);
+  else model.commit([op === "del" ? { key, del: true } : { key, value: $("value").value }]);
   $("read").textContent = `${op === "del" ? "Delete" : "Set"} ${keyName(key)} is queued${playing ? "." : ". Press Step or Play to run it."}`;
   draw();
 };
 
+if (LIVE) $("source").textContent = "This is the real Rust engine, slowed down, on a simulated disk. Nothing is saved.";
 reset();
-schedule();
+if (!LIVE) schedule();
 </script>
 </body>
 </html>

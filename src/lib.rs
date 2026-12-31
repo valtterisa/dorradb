@@ -48,4 +48,4 @@ pub use db::{Db, LevelStats, MAX_KEY_LEN, MAX_VALUE_LEN, Stats};
 pub use error::{Error, Result};
 pub use event::{Event, Item, Listener, TableContents};
 pub use options::Options;
-pub use tx::{Range, ReadTx, WriteTx};
+pub use tx::{Outcome, Place, Probe, Range, ReadTx, WriteTx};

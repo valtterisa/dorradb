@@ -6,7 +6,7 @@ rust-version = "1.89" # std::fs::File::try_lock
 description = "Embedded key-value store: an LSM tree with ACID transactions"
 license = "MIT"
 repository = "https://github.com/valtterisa/dorradb"
-include = ["src/**", "README.md", "LICENSE"]
+include = ["src/**", "viz/*.html", "viz/*.js", "README.md", "LICENSE"]
 
 [dependencies]
 crc32fast = "1.5"

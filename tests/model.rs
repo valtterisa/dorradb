@@ -5,8 +5,8 @@ mod common;
 use std::ops::Bound;
 
 use common::{Map, contents, open, tiny};
-use dorradb::Db;
 use dorradb::vfs::SimFs;
+use dorradb::{Db, Outcome};
 use proptest::prelude::*;
 
 #[derive(Debug, Clone)]
@@ -110,6 +110,10 @@ fn check(ops: Vec<Op>) {
             Op::Get(k) => {
                 assert_eq!(db.get(&k).unwrap(), map.get(&k).cloned());
                 assert_eq!(db.contains(&k).unwrap(), map.contains_key(&k));
+                let (value, probes) = db.begin_read().explain(&k).unwrap();
+                assert_eq!(value.as_ref(), map.get(&k));
+                let found = matches!(probes.last().unwrap().outcome, Outcome::Found);
+                assert_eq!(found, value.is_some());
             }
             Op::Range(from, to) => {
                 let tx = db.begin_read();
